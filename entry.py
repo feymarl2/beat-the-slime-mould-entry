@@ -16,14 +16,14 @@ from scipy.spatial.distance import cdist
 def cutoff_allow(median_density):
     return P['cutoff_scale'] * float(np.interp(math.log(max(median_density, 1.)),
                            np.log([1883., 2719., 3351., 5438., 10192.]),
-                           [.15, .01, .09, .10, .03]))
+                           [0.3, 0.015, 0.18, 0.115, 0.04]))
 
 
 
 def detour_cap(median_density):
     return P['detour_off'] + float(np.interp(math.log(max(median_density, 1.)),
                            np.log([1883., 2719., 3351., 5438., 10192.]),
-                           [1.42, 1.40, 1.42, 1.38, 1.36]))
+                           [1.51, 1.415, 1.49, 1.395, 1.37]))
 
 
 def cutoff_share(graph, peaks):
@@ -330,7 +330,7 @@ def build_base(city):
     median_density = population[order[np.searchsorted(np.cumsum(population[order]), population.sum() / 2)]]
     target = np.interp(math.log(max(median_density, 1.)),
                        np.log([1883., 2719., 3351., 5438.]),
-                       [.523, .6555, .692, .7463])
+                       [0.518, 0.6505, 0.687, 0.7413])
     target -= .008 * min(1., max(0., (population.sum() / 1e6 - 10.) / 10.))
     while population[covered].sum() < target * population.sum():
         ds = nearest.reshape(-1, len(fractions))
@@ -538,7 +538,7 @@ def improve(city, net):
     median = population[order[np.searchsorted(np.cumsum(population[order]), population.sum() / 2)]]
     target = np.interp(math.log(max(median, 1.)),
                        np.log([1883., 2719., 3351., 5438.]),
-                       [.523, .6555, .692, .7463])
+                       [0.518, 0.6505, 0.687, 0.7413])
     target -= .008 * min(1., max(0., (population.sum() / 1e6 - 10.) / 10.))
     required = min(covered, (target + .0002) * population.sum())
     direct = cdist(np.asarray(nodes)[peaks], np.asarray(nodes)[peaks])
@@ -648,7 +648,7 @@ def relocate_junctions(city, net):
     median = population[order[np.searchsorted(np.cumsum(population[order]), population.sum() / 2)]]
     target = np.interp(math.log(max(median, 1.)),
                        np.log([1883., 2719., 3351., 5438.]),
-                       [.523, .6555, .692, .7463])
+                       [0.518, 0.6505, 0.687, 0.7413])
     target -= .008 * min(1., max(0., (population.sum() / 1e6 - 10.) / 10.))
     required = min(covered, (target + .0002) * population.sum())
     direct = cdist(nodes[peaks], nodes[peaks])
@@ -769,7 +769,7 @@ def refine_leaves(city, net):
     median = population[order[np.searchsorted(np.cumsum(population[order]), population.sum() / 2)]]
     target = np.interp(math.log(max(median, 1.)),
                        np.log([1883., 2719., 3351., 5438.]),
-                       [.523, .6555, .692, .7463])
+                       [0.518, 0.6505, 0.687, 0.7413])
     target -= .008 * min(1., max(0., (population.sum() / 1e6 - 10.) / 10.))
     required = min(covered, (target + .0002) * population.sum())
 
@@ -851,7 +851,7 @@ def evaluate(city, net):
     median = population[order[np.searchsorted(np.cumsum(population[order]), population.sum() / 2)]]
     target = float(np.interp(math.log(max(median, 1.)),
                              np.log([1883., 2719., 3351., 5438.]),
-                             [.523, .6555, .692, .7463]))
+                             [0.518, 0.6505, 0.687, 0.7413]))
     target -= .008 * min(1., max(0., (population.sum() / 1e6 - 10.) / 10.))
     direct = cdist(nodes[peaks], nodes[peaks])
     upper = np.triu_indices(len(peaks), 1)
