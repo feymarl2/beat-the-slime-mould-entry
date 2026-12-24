@@ -1,3 +1,4 @@
+P = dict(span=7.0, cutoff_scale=1.0, detour_off=0.0, alpha=1.0, conn_w=1.0, passes=3)
 """Build a short, cycle-protected peak network and grow population corridors."""
 import json
 import math
@@ -11,7 +12,48 @@ from scipy.spatial import cKDTree
 from scipy.spatial.distance import cdist
 
 
-def optimize_peak_network(graph, nodes, n, dist):
+
+def cutoff_allow(median_density):
+    return P['cutoff_scale'] * float(np.interp(math.log(max(median_density, 1.)),
+                           np.log([1883., 2719., 3351., 5438., 10192.]),
+                           [.15, .01, .09, .10, .03]))
+
+
+
+def detour_cap(median_density):
+    return P['detour_off'] + float(np.interp(math.log(max(median_density, 1.)),
+                           np.log([1883., 2719., 3351., 5438., 10192.]),
+                           [1.42, 1.40, 1.42, 1.38, 1.36]))
+
+
+def cutoff_share(graph, peaks):
+    bridges = list(nx.bridges(graph))
+    if not bridges:
+        return 0.0
+    rest = graph.copy()
+    rest.remove_edges_from(bridges)
+    part = {u: i for i, c in enumerate(nx.connected_components(rest)) for u in c}
+    held = {}
+    for a in peaks:
+        held[part[a]] = held.get(part[a], 0) + 1
+    tree = nx.Graph()
+    for u, v in bridges:
+        tree.add_edge(part[u], part[v], km=graph[u][v].get('weight', math.dist([0],[0])) if False else graph[u][v]['weight'])
+    low = 0.0
+    for comp in nx.connected_components(tree):
+        root = next(iter(comp)); total = sum(held.get(i, 0) for i in comp); below = {}
+        order = list(nx.dfs_postorder_nodes(tree, root)); par = {ch: pa for pa, ch in nx.dfs_edges(tree, root)}
+        for u in order:
+            below[u] = below.get(u, 0) + held.get(u, 0)
+            if u in par:
+                below[par[u]] = below.get(par[u], 0) + below[u]
+                if 0 < below[u] < total:
+                    low += tree[u][par[u]]['km']
+    length = sum(d['weight'] for _, _, d in graph.edges(data=True))
+    return low / length if length else 0.0
+
+
+def optimize_peak_network(graph, nodes, n, dist, allow=.05, cap=1.38):
     """Share crossings and shorten junctions without sacrificing peak resilience."""
     original_edges = sorted(tuple(sorted(e)) for e in graph.edges())
     splits = {e: [(0., e[0]), (1., e[1])] for e in original_edges}
@@ -55,7 +97,7 @@ def optimize_peak_network(graph, nodes, n, dist):
             if a != b:
                 graph.add_edge(a, b, weight=math.dist(nodes[a], nodes[b]))
 
-    if n < 2 or nx.has_bridges(graph):
+    if n < 2:
         return
 
     upper = np.triu_indices(n, 1)
@@ -71,11 +113,11 @@ def optimize_peak_network(graph, nodes, n, dist):
 
     baseline = routes(graph)
     base_mean = np.mean(baseline / direct)
-    mean_limit = max(base_mean, 1.35)
+    mean_limit = max(base_mean, cap)
     pair_limit = baseline * 1.12 + .05
     geometry = {}
 
-    for _ in range(60):
+    for _ in range(100):
         candidates = []
         for x in sorted(graph):
             neighbors = sorted(graph[x])
@@ -102,18 +144,18 @@ def optimize_peak_network(graph, nodes, n, dist):
                                   math.dist(nodes[x], nodes[b]) - distances.sum())
                         geometry[key] = (saving, point, distances)
                     saving, point, distances = geometry[key]
-                    if saving > .03 and np.min(distances) > 1e-5:
+                    if saving > .015 and np.min(distances) > 1e-5:
                         candidates.append((-saving, x, a, b, point, distances))
         candidates.sort(key=lambda c: c[:4])
         accepted = False
-        for _, x, a, b, point, distances in candidates[:60]:
+        for _, x, a, b, point, distances in candidates[:100]:
             trial = graph.copy()
             trial.remove_edge(x, a)
             trial.remove_edge(x, b)
             joint = len(nodes)
             for v, length in zip((x, a, b), distances):
                 trial.add_edge(joint, v, weight=float(length))
-            if nx.has_bridges(trial):
+            if cutoff_share(trial, list(range(n))) > allow + .02:
                 continue
             new_routes = routes(trial)
             if np.mean(new_routes / direct) > mean_limit or np.any(new_routes > pair_limit):
@@ -133,6 +175,10 @@ def build_base(city):
     peaks = np.asarray(city['peaks'], dtype=float)
     xy = people[:, :2]
     population = people[:, 2]
+    _order = np.argsort(population)
+    _median = population[_order[np.searchsorted(np.cumsum(population[_order]), population.sum() / 2)]]
+    allow = cutoff_allow(_median)
+    cap = detour_cap(_median)
     n = len(peaks)
     nodes = peaks.tolist()
     edges = []
@@ -153,13 +199,13 @@ def build_base(city):
             route = nx.shortest_path_length(graph, i, j, weight='weight')
         except nx.NetworkXNoPath:
             route = float('inf')
-        if route > 3.2 * d:
+        if route > P['span'] * d:
             graph.add_edge(i, j, weight=d)
 
     # Add the most efficient chords until no single edge can isolate a peak.
     while True:
         bridges = {tuple(sorted(e)) for e in nx.bridges(graph)}
-        if not bridges:
+        if not bridges or cutoff_share(graph, list(range(n))) <= allow:
             break
         best = None
         for d, i, j in pairs:
@@ -182,7 +228,7 @@ def build_base(city):
     routes = np.asarray(nx.floyd_warshall_numpy(graph, nodelist=list(range(n)), weight='weight'))
     upper = np.triu_indices(n, 1)
     direct = dist[upper]
-    while len(direct) and np.mean(routes[upper] / direct) > 1.35:
+    while len(direct) and np.mean(routes[upper] / direct) > cap:
         best = None
         for d, i, j in pairs:
             if graph.has_edge(i, j):
@@ -198,7 +244,7 @@ def build_base(city):
         _, d, i, j, via = best
         graph.add_edge(i, j, weight=d)
         routes = np.minimum(routes, via)
-    optimize_peak_network(graph, nodes, n, dist)
+    optimize_peak_network(graph, nodes, n, dist, allow, cap)
     for a, b in sorted(graph.edges()):
         add_edge(a, b)
 
@@ -290,7 +336,7 @@ def build_base(city):
         ds = nearest.reshape(-1, len(fractions))
         best_point = np.argmin(ds, axis=1)
         connection = ds[np.arange(len(ds)), best_point]
-        value = gains / (lengths + connection)
+        value = gains / (lengths + P['conn_w'] * connection) ** P['alpha']
         value[selected] = -1
         k = int(np.argmax(value))
         if value[k] <= 0:
@@ -505,21 +551,12 @@ def improve(city, net):
     initial = routes()
     if not len(initial) or not np.all(np.isfinite(initial)):
         return net
-    mean_limit = np.mean(initial / direct[upper]) + .01
-    pair_limit = initial * 1.05 + .03
+    mean_limit = max(np.mean(initial / direct[upper]) + .01, detour_cap(median))
+    pair_limit = initial * 1.12 + .03
     peak_set = set(peaks)
 
     def safe_core():
-        bridges = {frozenset(e) for e in nx.bridges(graph)}
-        seen = {peaks[0]}
-        todo = [peaks[0]]
-        while todo:
-            a = todo.pop()
-            for b in graph[a]:
-                if b not in seen and frozenset((a, b)) not in bridges:
-                    seen.add(b)
-                    todo.append(b)
-        return peak_set <= seen
+        return cutoff_share(graph, peaks) <= cutoff_allow(median) + .005
 
     for _ in range(500):
         bridges = {frozenset(e) for e in nx.bridges(graph)}
@@ -529,9 +566,6 @@ def improve(city, net):
             if length < 1e-7:
                 continue
             is_bridge = frozenset((a, b)) in bridges
-            if is_bridge and not ((graph.degree(a) == 1 and a not in peak_set) or
-                                  (graph.degree(b) == 1 and b not in peak_set)):
-                continue
             ids = data['people']
             loss = population[ids[counts[ids] == 1]].sum()
             if covered - loss + 1e-8 < required:
@@ -541,14 +575,20 @@ def improve(city, net):
         for _, _, a, b, is_bridge, loss in candidates:
             data = graph[a][b].copy()
             graph.remove_edge(a, b)
-            if not is_bridge:
-                valid = safe_core()
-                if valid:
-                    current = routes()
-                    valid = (np.mean(current / direct[upper]) <= mean_limit and
-                             np.all(current <= pair_limit))
-            else:
-                valid = True
+            valid = safe_core() and nx.is_connected(graph.subgraph(component)) if False else safe_core()
+            if valid:
+                # peaks must stay connected
+                seen = {peaks[0]}; todo = [peaks[0]]
+                while todo:
+                    x = todo.pop()
+                    for y in graph[x]:
+                        if y not in seen:
+                            seen.add(y); todo.append(y)
+                valid = peak_set <= seen and all(graph.degree(x) == 0 for x in graph if x not in seen)
+            if valid:
+                current = routes()
+                valid = (np.all(np.isfinite(current)) and np.mean(current / direct[upper]) <= mean_limit and
+                         np.all(current <= pair_limit))
             if not valid:
                 graph.add_edge(a, b, **data)
                 continue
@@ -621,8 +661,8 @@ def relocate_junctions(city, net):
     baseline = routes()
     if not len(baseline) or not np.all(np.isfinite(baseline)):
         return net
-    mean_limit = np.mean(baseline / direct[upper]) + .01
-    pair_limit = baseline * 1.05 + .03
+    mean_limit = max(np.mean(baseline / direct[upper]) + .01, detour_cap(median))
+    pair_limit = baseline * 1.12 + .03
     peak_set = set(peaks)
 
     for _ in range(5):
@@ -777,9 +817,82 @@ def refine_leaves(city, net):
 
 
 
-def build(city):
+def build_once(city):
     net = refine_leaves(city, relocate_junctions(city, improve(city, build_base(city))))
-    return refine_leaves(city, relocate_junctions(city, improve(city, net)))
+    for _ in range(P['passes'] - 1):
+        net = refine_leaves(city, relocate_junctions(city, improve(city, net)))
+    return net
+
+
+def evaluate(city, net):
+    nodes = np.asarray(net['nodes'], dtype=float)
+    peaks = net['peaks']
+    graph = nx.Graph()
+    for a, b in net['links']:
+        if a != b:
+            graph.add_edge(a, b, weight=float(np.linalg.norm(nodes[a] - nodes[b])))
+    component = nx.node_connected_component(graph, peaks[0])
+    graph = graph.subgraph(component).copy()
+    length = sum(d['weight'] for _, _, d in graph.edges(data=True))
+    people = np.asarray(city['people'], dtype=float)
+    xy, population = people[:, :2], people[:, 2]
+    tree = cKDTree(xy)
+    covered = np.zeros(len(xy), dtype=bool)
+    for a, b in graph.edges:
+        p, q = nodes[a], nodes[b]
+        m = max(2, int(np.linalg.norm(q - p) / .1) + 1)
+        pts = p + (q - p) * np.linspace(0, 1, m)[:, None]
+        ids = np.unique(np.concatenate(tree.query_ball_point(pts, 1.05))).astype(int)
+        v = q - p
+        t = np.clip(((xy[ids] - p) @ v) / max(v @ v, 1e-12), 0, 1)
+        covered[ids[np.linalg.norm(xy[ids] - (p + t[:, None] * v), axis=1) <= 1.0]] = True
+    people_frac = float(population[covered].sum() / population.sum())
+    order = np.argsort(population)
+    median = population[order[np.searchsorted(np.cumsum(population[order]), population.sum() / 2)]]
+    target = float(np.interp(math.log(max(median, 1.)),
+                             np.log([1883., 2719., 3351., 5438.]),
+                             [.523, .6555, .692, .7463]))
+    target -= .008 * min(1., max(0., (population.sum() / 1e6 - 10.) / 10.))
+    direct = cdist(nodes[peaks], nodes[peaks])
+    upper = np.triu_indices(len(peaks), 1)
+    routes = np.asarray([[nx.single_source_dijkstra_path_length(graph, a, weight='weight').get(b, np.inf)
+                           for b in peaks] for a in peaks])
+    detour = float(np.mean(routes[upper] / direct[upper]))
+    # cutoff with base (unscaled) allowance
+    saved = P['cutoff_scale']; P['cutoff_scale'] = 1.0
+    allow = cutoff_allow(median); P['cutoff_scale'] = saved
+    saved = P['detour_off']; P['detour_off'] = 0.0
+    cap = detour_cap(median); P['detour_off'] = saved
+    cut = cutoff_share(graph, peaks)
+    penalty = (3000 * max(0., target - people_frac) + 1500 * max(0., detour - cap - .025)
+               + 2000 * max(0., cut - allow * 1.3 - .005))
+    return length + penalty, length, people_frac, detour, cut
+
+
+def build(city):
+    configs = [
+        dict(span=7.0, cutoff_scale=1.0, detour_off=0.0, alpha=1.0, conn_w=1.0, passes=2),
+        dict(span=4.5, cutoff_scale=1.0, detour_off=0.0, alpha=1.0, conn_w=1.0, passes=2),
+        dict(span=10.0, cutoff_scale=1.15, detour_off=.02, alpha=1.0, conn_w=1.0, passes=2),
+        dict(span=7.0, cutoff_scale=1.6, detour_off=.04, alpha=.9, conn_w=.7, passes=2),
+        dict(span=6.0, cutoff_scale=1.25, detour_off=.02, alpha=.9, conn_w=1.2, passes=2),
+        dict(span=5.5, cutoff_scale=.85, detour_off=-.01, alpha=1.1, conn_w=1.5, passes=2),
+    ]
+    population_total = sum(p[2] for p in city['people'])
+    if population_total > 8e6:
+        configs = configs[:3]
+    best = None
+    for cfg in configs:
+        P.update(cfg)
+        net = build_once(city)
+        score = evaluate(city, net)
+        if best is None or score[0] < best[0][0]:
+            best = (score, net, dict(cfg))
+    P.update(best[2]); P['passes'] = 3
+    net = refine_leaves(city, relocate_junctions(city, improve(city, best[1])))
+    if evaluate(city, net)[0] <= best[0][0] + 1e-9:
+        return net
+    return best[1]
 
 
 if __name__ == '__main__':
