@@ -284,7 +284,7 @@ def build_base(city):
     median_density = population[order[np.searchsorted(np.cumsum(population[order]), population.sum() / 2)]]
     target = np.interp(math.log(max(median_density, 1.)),
                        np.log([1883., 2719., 3351., 5438.]),
-                       [.54, .665, .695, .75])
+                       [.537, .662, .692, .747])
     while population[covered].sum() < target * population.sum():
         ds = nearest.reshape(-1, len(fractions))
         best_point = np.argmin(ds, axis=1)
@@ -491,7 +491,7 @@ def improve(city, net):
     median = population[order[np.searchsorted(np.cumsum(population[order]), population.sum() / 2)]]
     target = np.interp(math.log(max(median, 1.)),
                        np.log([1883., 2719., 3351., 5438.]),
-                       [.54, .665, .695, .75])
+                       [.537, .662, .692, .747])
     required = min(covered, (target + .0002) * population.sum())
     direct = cdist(np.asarray(nodes)[peaks], np.asarray(nodes)[peaks])
     upper = np.triu_indices(len(peaks), 1)
@@ -606,7 +606,7 @@ def relocate_junctions(city, net):
     median = population[order[np.searchsorted(np.cumsum(population[order]), population.sum() / 2)]]
     target = np.interp(math.log(max(median, 1.)),
                        np.log([1883., 2719., 3351., 5438.]),
-                       [.54, .665, .695, .75])
+                       [.537, .662, .692, .747])
     required = min(covered, (target + .0002) * population.sum())
     direct = cdist(nodes[peaks], nodes[peaks])
     upper = np.triu_indices(len(peaks), 1)
@@ -726,7 +726,7 @@ def refine_leaves(city, net):
     median = population[order[np.searchsorted(np.cumsum(population[order]), population.sum() / 2)]]
     target = np.interp(math.log(max(median, 1.)),
                        np.log([1883., 2719., 3351., 5438.]),
-                       [.54, .665, .695, .75])
+                       [.537, .662, .692, .747])
     required = min(covered, (target + .0002) * population.sum())
 
     for _ in range(500):
@@ -774,8 +774,7 @@ def refine_leaves(city, net):
 
 
 def build(city):
-    r=refine_leaves(city, relocate_junctions(city, improve(city, build_base(city))))
-    return refine_leaves(city, relocate_junctions(city, improve(city, r)))
+    return refine_leaves(city, relocate_junctions(city, improve(city, build_base(city))))
 
 
 if __name__ == '__main__':
