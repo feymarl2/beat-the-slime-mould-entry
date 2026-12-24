@@ -128,7 +128,7 @@ def optimize_peak_network(graph, nodes, n, dist):
             break
 
 
-def build(city):
+def build_base(city):
     people = np.asarray(city['people'], dtype=float)
     peaks = np.asarray(city['peaks'], dtype=float)
     xy = people[:, :2]
@@ -401,6 +401,381 @@ def build(city):
             pruned[leaf][other]['people'] = ids
     links = [list(edge) for edge in pruned.edges]
     return {'nodes': nodes, 'links': links, 'peaks': list(range(n))}
+
+
+
+def planarize(nodes, links):
+    edges = sorted({tuple(sorted(edge)) for edge in links if edge[0] != edge[1]})
+    splits = [[(0., a), (1., b)] for a, b in edges]
+    points = {}
+
+    def cross(a, b):
+        return a[0] * b[1] - a[1] * b[0]
+
+    for i, (a, b) in enumerate(edges):
+        p = np.asarray(nodes[a])
+        r = np.asarray(nodes[b]) - p
+        for j in range(i + 1, len(edges)):
+            c, d = edges[j]
+            if len({a, b, c, d}) != 4:
+                continue
+            q = np.asarray(nodes[c])
+            s = np.asarray(nodes[d]) - q
+            den = cross(r, s)
+            if abs(den) < 1e-10:
+                continue
+            t, u = cross(q - p, s) / den, cross(q - p, r) / den
+            if not (1e-7 < t < 1 - 1e-7 and 1e-7 < u < 1 - 1e-7):
+                continue
+            point = p + t * r
+            key = tuple(np.round(point, 8))
+            if key not in points:
+                if (any(abs(t - v) * np.linalg.norm(r) < 1e-7 for v, _ in splits[i]) or
+                        any(abs(u - v) * np.linalg.norm(s) < 1e-7 for v, _ in splits[j])):
+                    continue
+                points[key] = len(nodes)
+                nodes.append(point.tolist())
+            joint = points[key]
+            splits[i].append((t, joint))
+            splits[j].append((u, joint))
+
+    graph = nx.Graph()
+    for parts in splits:
+        parts = sorted(set(parts))
+        for (_, a), (_, b) in zip(parts, parts[1:]):
+            if a != b:
+                graph.add_edge(a, b, weight=math.dist(nodes[a], nodes[b]))
+    return graph
+
+
+def improve(city, net):
+    nodes = net['nodes']
+    peaks = net['peaks']
+    graph = planarize(nodes, net['links'])
+    if not peaks or any(p not in graph for p in peaks):
+        return net
+    component = nx.node_connected_component(graph, peaks[0])
+    if any(p not in component for p in peaks):
+        return net
+    graph = graph.subgraph(component).copy()
+    population_data = np.asarray(city['people'], dtype=float)
+    xy, population = population_data[:, :2], population_data[:, 2]
+    tree = cKDTree(xy)
+
+    def people_on(a, b):
+        a, b = np.asarray(nodes[a]), np.asarray(nodes[b])
+        length = np.linalg.norm(b - a)
+        samples = a + (b - a) * np.linspace(0, 1, max(2, int(length / .05) + 1))[:, None]
+        nearby = tree.query_ball_point(samples[::20], 1.51)
+        ids = np.asarray(sorted(set(q for group in nearby for q in group)), dtype=int)
+        ids = np.union1d(ids, tree.query_ball_point(samples[-1], 1.01)).astype(int)
+        if not len(ids):
+            return ids
+        v = b - a
+        l2 = np.dot(v, v)
+        if l2:
+            t = np.clip(((xy[ids] - a) @ v) / l2, 0, 1)
+            ix = np.rint(t * (len(samples) - 1)).astype(int)
+        else:
+            ix = np.zeros(len(ids), dtype=int)
+        delta = xy[ids] - samples[ix]
+        return ids[np.sum(delta * delta, axis=1) <= 1. + 1e-12]
+
+    counts = np.zeros(len(xy), dtype=int)
+    for a, b in graph.edges:
+        ids = people_on(a, b)
+        graph[a][b]['people'] = ids
+        counts[ids] += 1
+    covered = population[counts > 0].sum()
+    order = np.argsort(population)
+    median = population[order[np.searchsorted(np.cumsum(population[order]), population.sum() / 2)]]
+    target = np.interp(math.log(max(median, 1.)),
+                       np.log([1883., 2719., 3351., 5438.]),
+                       [.54, .665, .695, .75])
+    required = min(covered, (target + .0002) * population.sum())
+    direct = cdist(np.asarray(nodes)[peaks], np.asarray(nodes)[peaks])
+    upper = np.triu_indices(len(peaks), 1)
+
+    def routes():
+        distances = [nx.single_source_dijkstra_path_length(graph, a, weight='weight') for a in peaks]
+        return np.asarray([[row.get(b, np.inf) for b in peaks] for row in distances])[upper]
+
+    initial = routes()
+    if not len(initial) or not np.all(np.isfinite(initial)):
+        return net
+    mean_limit = np.mean(initial / direct[upper]) + .01
+    pair_limit = initial * 1.05 + .03
+    peak_set = set(peaks)
+
+    def safe_core():
+        bridges = {frozenset(e) for e in nx.bridges(graph)}
+        seen = {peaks[0]}
+        todo = [peaks[0]]
+        while todo:
+            a = todo.pop()
+            for b in graph[a]:
+                if b not in seen and frozenset((a, b)) not in bridges:
+                    seen.add(b)
+                    todo.append(b)
+        return peak_set <= seen
+
+    for _ in range(500):
+        bridges = {frozenset(e) for e in nx.bridges(graph)}
+        candidates = []
+        for a, b, data in graph.edges(data=True):
+            length = data['weight']
+            if length < 1e-7:
+                continue
+            is_bridge = frozenset((a, b)) in bridges
+            if is_bridge and not ((graph.degree(a) == 1 and a not in peak_set) or
+                                  (graph.degree(b) == 1 and b not in peak_set)):
+                continue
+            ids = data['people']
+            loss = population[ids[counts[ids] == 1]].sum()
+            if covered - loss + 1e-8 < required:
+                continue
+            candidates.append((loss / length, -length, a, b, is_bridge, loss))
+        candidates.sort()
+        for _, _, a, b, is_bridge, loss in candidates:
+            data = graph[a][b].copy()
+            graph.remove_edge(a, b)
+            if not is_bridge:
+                valid = safe_core()
+                if valid:
+                    current = routes()
+                    valid = (np.mean(current / direct[upper]) <= mean_limit and
+                             np.all(current <= pair_limit))
+            else:
+                valid = True
+            if not valid:
+                graph.add_edge(a, b, **data)
+                continue
+            counts[data['people']] -= 1
+            covered -= loss
+            break
+        else:
+            break
+
+    net['links'] = [list(edge) for edge in graph.edges]
+    return net
+
+
+
+def relocate_junctions(city, net):
+    nodes = np.asarray(net['nodes'], dtype=float)
+    peaks = net['peaks']
+    graph = nx.Graph()
+    for a, b in net['links']:
+        if a != b:
+            graph.add_edge(a, b, weight=float(np.linalg.norm(nodes[a] - nodes[b])))
+    if not peaks or any(p not in graph for p in peaks):
+        return net
+    component = nx.node_connected_component(graph, peaks[0])
+    if any(p not in component for p in peaks):
+        return net
+    graph = graph.subgraph(component).copy()
+    people = np.asarray(city['people'], dtype=float)
+    xy, population = people[:, :2], people[:, 2]
+    tree = cKDTree(xy)
+
+    def people_on(a, b):
+        length = np.linalg.norm(b - a)
+        samples = a + (b - a) * np.linspace(0, 1, max(2, int(length / .05) + 1))[:, None]
+        nearby = tree.query_ball_point(samples[::20], 1.51)
+        ids = np.asarray(sorted(set(q for group in nearby for q in group)), dtype=int)
+        ids = np.union1d(ids, tree.query_ball_point(samples[-1], 1.01)).astype(int)
+        if not len(ids):
+            return ids
+        v = b - a
+        l2 = np.dot(v, v)
+        if l2:
+            t = np.clip(((xy[ids] - a) @ v) / l2, 0, 1)
+            ix = np.rint(t * (len(samples) - 1)).astype(int)
+        else:
+            ix = np.zeros(len(ids), dtype=int)
+        delta = xy[ids] - samples[ix]
+        return ids[np.sum(delta * delta, axis=1) <= 1. + 1e-12]
+
+    counts = np.zeros(len(xy), dtype=int)
+    for a, b in graph.edges:
+        ids = people_on(nodes[a], nodes[b])
+        graph[a][b]['people'] = ids
+        counts[ids] += 1
+    covered = population[counts > 0].sum()
+    order = np.argsort(population)
+    median = population[order[np.searchsorted(np.cumsum(population[order]), population.sum() / 2)]]
+    target = np.interp(math.log(max(median, 1.)),
+                       np.log([1883., 2719., 3351., 5438.]),
+                       [.54, .665, .695, .75])
+    required = min(covered, (target + .0002) * population.sum())
+    direct = cdist(nodes[peaks], nodes[peaks])
+    upper = np.triu_indices(len(peaks), 1)
+
+    def routes():
+        distances = [nx.single_source_dijkstra_path_length(graph, p, weight='weight') for p in peaks]
+        return np.asarray([[row.get(p, np.inf) for p in peaks] for row in distances])[upper]
+
+    baseline = routes()
+    if not len(baseline) or not np.all(np.isfinite(baseline)):
+        return net
+    mean_limit = np.mean(baseline / direct[upper]) + .01
+    pair_limit = baseline * 1.05 + .03
+    peak_set = set(peaks)
+
+    for _ in range(5):
+        changed = False
+        for node in sorted(graph):
+            if node in peak_set or graph.degree(node) < 3:
+                continue
+            neighbors = sorted(graph[node])
+            old = nodes[node].copy()
+            neighbor_points = nodes[neighbors]
+            point = old.copy()
+            for _ in range(80):
+                distances = np.linalg.norm(neighbor_points - point, axis=1)
+                if np.min(distances) < 1e-8:
+                    break
+                weights = 1 / distances
+                new = np.sum(neighbor_points * weights[:, None], axis=0) / weights.sum()
+                if np.linalg.norm(new - point) < 1e-7:
+                    point = new
+                    break
+                point = new
+            old_length = sum(graph[node][b]['weight'] for b in neighbors)
+            old_ids = [graph[node][b]['people'] for b in neighbors]
+            for fraction in (1., .5, .25, .125):
+                trial = old + fraction * (point - old)
+                new_lengths = np.linalg.norm(neighbor_points - trial, axis=1)
+                if old_length - new_lengths.sum() < .005 or min(new_lengths) < 1e-6:
+                    continue
+                new_ids = [people_on(trial, nodes[b]) for b in neighbors]
+                affected = np.unique(np.concatenate(old_ids + new_ids))
+                before = counts[affected] > 0
+                for ids in old_ids:
+                    counts[ids] -= 1
+                for ids in new_ids:
+                    counts[ids] += 1
+                after = counts[affected] > 0
+                new_covered = covered + population[affected[after & ~before]].sum() - population[affected[before & ~after]].sum()
+                valid = new_covered + 1e-8 >= required
+                if valid:
+                    for b, length in zip(neighbors, new_lengths):
+                        graph[node][b]['weight'] = float(length)
+                    current = routes()
+                    valid = (np.mean(current / direct[upper]) <= mean_limit and
+                             np.all(current <= pair_limit))
+                if valid:
+                    nodes[node] = trial
+                    covered = new_covered
+                    for b, ids in zip(neighbors, new_ids):
+                        graph[node][b]['people'] = ids
+                    changed = True
+                    break
+                for ids in new_ids:
+                    counts[ids] -= 1
+                for ids in old_ids:
+                    counts[ids] += 1
+                for b in neighbors:
+                    graph[node][b]['weight'] = float(np.linalg.norm(old - nodes[b]))
+        if not changed:
+            break
+    net['nodes'] = nodes.tolist()
+    return net
+
+
+
+def refine_leaves(city, net):
+    nodes = np.asarray(net['nodes'], dtype=float)
+    peaks = set(net['peaks'])
+    graph = nx.Graph(net['links'])
+    if not peaks or any(p not in graph for p in peaks):
+        return net
+    component = nx.node_connected_component(graph, net['peaks'][0])
+    if not peaks <= component:
+        return net
+    graph = graph.subgraph(component).copy()
+    people = np.asarray(city['people'], dtype=float)
+    xy, population = people[:, :2], people[:, 2]
+    tree = cKDTree(xy)
+
+    def people_on(a, b):
+        length = np.linalg.norm(b - a)
+        samples = a + (b - a) * np.linspace(0, 1, max(2, int(length / .05) + 1))[:, None]
+        nearby = tree.query_ball_point(samples[::20], 1.51)
+        ids = np.asarray(sorted(set(q for group in nearby for q in group)), dtype=int)
+        ids = np.union1d(ids, tree.query_ball_point(samples[-1], 1.01)).astype(int)
+        if not len(ids):
+            return ids
+        v = b - a
+        l2 = np.dot(v, v)
+        if l2:
+            t = np.clip(((xy[ids] - a) @ v) / l2, 0, 1)
+            ix = np.rint(t * (len(samples) - 1)).astype(int)
+        else:
+            ix = np.zeros(len(ids), dtype=int)
+        delta = xy[ids] - samples[ix]
+        return ids[np.sum(delta * delta, axis=1) <= 1. + 1e-12]
+
+    counts = np.zeros(len(xy), dtype=int)
+    for a, b in graph.edges:
+        ids = people_on(nodes[a], nodes[b])
+        graph[a][b]['people'] = ids
+        counts[ids] += 1
+    covered = population[counts > 0].sum()
+    order = np.argsort(population)
+    median = population[order[np.searchsorted(np.cumsum(population[order]), population.sum() / 2)]]
+    target = np.interp(math.log(max(median, 1.)),
+                       np.log([1883., 2719., 3351., 5438.]),
+                       [.54, .665, .695, .75])
+    required = min(covered, (target + .0002) * population.sum())
+
+    for _ in range(500):
+        best = None
+        for leaf in sorted(graph):
+            if leaf in peaks or graph.degree(leaf) != 1:
+                continue
+            other = next(iter(graph[leaf]))
+            a, b = nodes[leaf], nodes[other]
+            length = np.linalg.norm(b - a)
+            if length < 1e-8:
+                continue
+            old_ids = graph[leaf][other]['people']
+            for saving in np.r_[np.arange(.1, length, .1), length]:
+                trial = a + (b - a) * (saving / length)
+                ids = people_on(trial, b) if saving < length else np.empty(0, dtype=int)
+                affected = np.union1d(old_ids, ids)
+                before = counts[affected] > 0
+                counts[old_ids] -= 1
+                counts[ids] += 1
+                after = counts[affected] > 0
+                delta = population[affected[after & ~before]].sum() - population[affected[before & ~after]].sum()
+                counts[ids] -= 1
+                counts[old_ids] += 1
+                if covered + delta + 1e-8 < required:
+                    continue
+                key = (-delta / saving, -saving, leaf, other)
+                if best is None or key < best[0]:
+                    best = (key, leaf, other, float(saving), length, trial, ids, delta)
+        if best is None:
+            break
+        _, leaf, other, saving, length, trial, ids, delta = best
+        counts[graph[leaf][other]['people']] -= 1
+        counts[ids] += 1
+        covered += delta
+        if saving == length:
+            graph.remove_edge(leaf, other)
+        else:
+            nodes[leaf] = trial
+            graph[leaf][other]['people'] = ids
+    net['nodes'] = nodes.tolist()
+    net['links'] = [list(edge) for edge in graph.edges]
+    return net
+
+
+
+def build(city):
+    r=refine_leaves(city, relocate_junctions(city, improve(city, build_base(city))))
+    return refine_leaves(city, relocate_junctions(city, improve(city, r)))
 
 
 if __name__ == '__main__':
