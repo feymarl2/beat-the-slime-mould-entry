@@ -284,7 +284,8 @@ def build_base(city):
     median_density = population[order[np.searchsorted(np.cumsum(population[order]), population.sum() / 2)]]
     target = np.interp(math.log(max(median_density, 1.)),
                        np.log([1883., 2719., 3351., 5438.]),
-                       [.537, .662, .692, .747])
+                       [.523, .6555, .692, .7463])
+    target -= .008 * min(1., max(0., (population.sum() / 1e6 - 10.) / 10.))
     while population[covered].sum() < target * population.sum():
         ds = nearest.reshape(-1, len(fractions))
         best_point = np.argmin(ds, axis=1)
@@ -491,7 +492,8 @@ def improve(city, net):
     median = population[order[np.searchsorted(np.cumsum(population[order]), population.sum() / 2)]]
     target = np.interp(math.log(max(median, 1.)),
                        np.log([1883., 2719., 3351., 5438.]),
-                       [.537, .662, .692, .747])
+                       [.523, .6555, .692, .7463])
+    target -= .008 * min(1., max(0., (population.sum() / 1e6 - 10.) / 10.))
     required = min(covered, (target + .0002) * population.sum())
     direct = cdist(np.asarray(nodes)[peaks], np.asarray(nodes)[peaks])
     upper = np.triu_indices(len(peaks), 1)
@@ -606,7 +608,8 @@ def relocate_junctions(city, net):
     median = population[order[np.searchsorted(np.cumsum(population[order]), population.sum() / 2)]]
     target = np.interp(math.log(max(median, 1.)),
                        np.log([1883., 2719., 3351., 5438.]),
-                       [.537, .662, .692, .747])
+                       [.523, .6555, .692, .7463])
+    target -= .008 * min(1., max(0., (population.sum() / 1e6 - 10.) / 10.))
     required = min(covered, (target + .0002) * population.sum())
     direct = cdist(nodes[peaks], nodes[peaks])
     upper = np.triu_indices(len(peaks), 1)
@@ -726,7 +729,8 @@ def refine_leaves(city, net):
     median = population[order[np.searchsorted(np.cumsum(population[order]), population.sum() / 2)]]
     target = np.interp(math.log(max(median, 1.)),
                        np.log([1883., 2719., 3351., 5438.]),
-                       [.537, .662, .692, .747])
+                       [.523, .6555, .692, .7463])
+    target -= .008 * min(1., max(0., (population.sum() / 1e6 - 10.) / 10.))
     required = min(covered, (target + .0002) * population.sum())
 
     for _ in range(500):
@@ -774,7 +778,8 @@ def refine_leaves(city, net):
 
 
 def build(city):
-    return refine_leaves(city, relocate_junctions(city, improve(city, build_base(city))))
+    net = refine_leaves(city, relocate_junctions(city, improve(city, build_base(city))))
+    return refine_leaves(city, relocate_junctions(city, improve(city, net)))
 
 
 if __name__ == '__main__':
