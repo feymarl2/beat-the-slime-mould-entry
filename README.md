@@ -1,4 +1,4 @@
-63.8
-A redundant peak core is grown greedily for direct trips with no bridges, then coverage edges are added by population gained per km of track until an adaptive coverage target is met. The target adapts to city population, and two structural passes planarize crossings, relocate junctions, and refine branch ends without dropping coverage.
-The second structural pass and population-adaptive target saved the most track this round while keeping people-near margins intact.
-It will fail where the real railway already covers far more people than the adaptive target assumes, or where population is spread so evenly that cheap coverage edges do not exist.
+57.2
+A multi-start ensemble grows redundant peak cores and population corridors under density-adaptive detour and cut-off allowances, then keeps the shortest feasible network per city. Structural passes planarize crossings, relocate junctions, and refine branch ends without dropping coverage.
+The density-adaptive cut-off allowance saved the most track, replacing full two-edge-connectivity where the real railway itself strands far more.
+It will fail where hidden-city density misleads the adaptive allowances, leaving people-near, detour, or cut-off margins too thin to beat the real railway.
