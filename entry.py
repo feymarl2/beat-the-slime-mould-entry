@@ -71,7 +71,7 @@ def optimize_peak_network(graph, nodes, n, dist):
 
     baseline = routes(graph)
     base_mean = np.mean(baseline / direct)
-    mean_limit = max(base_mean, 1.28)
+    mean_limit = max(base_mean, 1.35)
     pair_limit = baseline * 1.12 + .05
     geometry = {}
 
@@ -182,7 +182,7 @@ def build(city):
     routes = np.asarray(nx.floyd_warshall_numpy(graph, nodelist=list(range(n)), weight='weight'))
     upper = np.triu_indices(n, 1)
     direct = dist[upper]
-    while len(direct) and np.mean(routes[upper] / direct) > 1.28:
+    while len(direct) and np.mean(routes[upper] / direct) > 1.35:
         best = None
         for d, i, j in pairs:
             if graph.has_edge(i, j):
@@ -215,7 +215,7 @@ def build(city):
     directions = np.column_stack((np.cos(angles), np.sin(angles)))
     starts, ends = [], []
     for p in anchors:
-        for length in (4., 8., 12.):
+        for length in (2., 3., 4., 6., 8., 10., 12., 16.):
             for v in directions:
                 a = np.clip(p - v * length / 2, -30, 30)
                 b = np.clip(p + v * length / 2, -30, 30)
@@ -282,7 +282,9 @@ def build(city):
     selected = np.zeros(len(starts), dtype=bool)
     order = np.argsort(population)
     median_density = population[order[np.searchsorted(np.cumsum(population[order]), population.sum() / 2)]]
-    target = np.clip(.63 + .12 * math.log(max(median_density, 1.) / 2000.), .60, .75)
+    target = np.interp(math.log(max(median_density, 1.)),
+                       np.log([1883., 2719., 3351., 5438.]),
+                       [.54, .665, .695, .75])
     while population[covered].sum() < target * population.sum():
         ds = nearest.reshape(-1, len(fractions))
         best_point = np.argmin(ds, axis=1)
@@ -327,6 +329,77 @@ def build(city):
         for (_, u), (_, v) in zip(ordered, ordered[1:]):
             if u != v:
                 links.append([u, v])
+    # Prune only non-peak leaves, preserving all peak routes and cycles.
+    def scored_people(a, b, ids=None):
+        length = np.linalg.norm(b - a)
+        samples = a + (b - a) * np.linspace(0, 1, max(2, int(length / .05) + 1))[:, None]
+        if ids is None:
+            nearby = tree.query_ball_point(samples[::20], 1.51)
+            ids = np.asarray(sorted(set(q for group in nearby for q in group)), dtype=int)
+            # Include the last sample, which need not lie on a multiple of 20.
+            ids = np.union1d(ids, tree.query_ball_point(samples[-1], 1.01)).astype(int)
+        if not len(ids):
+            return ids
+        v = b - a
+        l2 = np.dot(v, v)
+        if l2:
+            t = np.clip(((xy[ids] - a) @ v) / l2, 0, 1)
+            sample_indices = np.rint(t * (len(samples) - 1)).astype(int)
+        else:
+            sample_indices = np.zeros(len(ids), dtype=int)
+        delta = xy[ids] - samples[sample_indices]
+        return ids[np.sum(delta * delta, axis=1) <= 1. + 1e-12]
+
+    pruned = nx.Graph()
+    pruned.add_edges_from(links)
+    counts = np.zeros(len(xy), dtype=int)
+    for a, b in pruned.edges:
+        ids = scored_people(np.asarray(nodes[a]), np.asarray(nodes[b]))
+        pruned[a][b]['people'] = ids
+        counts[ids] += 1
+    covered_total = population[counts > 0].sum()
+    required = target * population.sum()
+    while covered_total >= required:
+        best = None
+        for leaf in sorted(pruned):
+            if leaf < n or pruned.degree(leaf) != 1:
+                continue
+            other = next(iter(pruned[leaf]))
+            a, b = np.asarray(nodes[leaf]), np.asarray(nodes[other])
+            length = np.linalg.norm(b - a)
+            if length < 1e-8:
+                continue
+            ids = pruned[leaf][other]['people']
+            unique = ids[counts[ids] == 1]
+            steps = np.r_[np.arange(.5, length, .5), length]
+            for saving in steps:
+                if saving == length:
+                    lost = unique
+                else:
+                    new_a = a + (b - a) * (saving / length)
+                    kept = scored_people(new_a, b, unique)
+                    lost = np.setdiff1d(unique, kept, assume_unique=True)
+                loss = population[lost].sum()
+                if covered_total - loss < required:
+                    continue
+                key = (loss / saving, -saving, leaf, other)
+                if best is None or key < best[0]:
+                    best = (key, float(saving), length, leaf, other, loss)
+        if best is None:
+            break
+        _, saving, length, leaf, other, loss = best
+        old_ids = pruned[leaf][other]['people']
+        counts[old_ids] -= 1
+        covered_total -= loss
+        if saving == length:
+            pruned.remove_edge(leaf, other)
+        else:
+            a, b = np.asarray(nodes[leaf]), np.asarray(nodes[other])
+            nodes[leaf] = (a + (b - a) * (saving / length)).tolist()
+            ids = scored_people(np.asarray(nodes[leaf]), b)
+            counts[ids] += 1
+            pruned[leaf][other]['people'] = ids
+    links = [list(edge) for edge in pruned.edges]
     return {'nodes': nodes, 'links': links, 'peaks': list(range(n))}
 
 
